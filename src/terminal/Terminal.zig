@@ -2325,6 +2325,81 @@ pub fn cursorIsAtPrompt(self: *Terminal) bool {
     };
 }
 
+/// True if the cursor is on the input line of a primary shell prompt, as
+/// marked by semantic prompts (OSC 133), so the next line of input starts a
+/// new command. Unlike `cursorIsAtPrompt`, this is false at a continuation
+/// prompt of a pending command (PS2), while a command runs (also when a shell
+/// builtin such as `read` waits for input, which is command output), on the
+/// alternate screen, without shell integration, and when a multi-line draft
+/// has input on lines below the cursor's line.
+///
+/// A multi-line primary prompt marks its later lines as continuations too.
+/// Such a line counts as a primary prompt when no input was entered between
+/// it and the prompt's first line; a pending command always has input there.
+pub fn cursorIsAtPrimaryPrompt(self: *Terminal) bool {
+    if (self.screens.active_key == .alternate) return false;
+    const cursor: *const Screen.Cursor = &self.screens.active.cursor;
+    if (cursor.semantic_content == .output) return false;
+
+    // Find the first row of the cursor's logical (soft-wrapped) line. A
+    // primary prompt mark anywhere in that line means it began a new command:
+    // the prompt may start on a wrapped row (zsh's PROMPT_SP fills a partial
+    // line until it wraps), and a long draft wraps after it.
+    var start = cursor.page_pin.*;
+    var primary = false;
+    while (true) {
+        const row = start.rowAndCell().row;
+        if (row.semantic_prompt == .prompt) primary = true;
+        if (!row.wrap_continuation) break;
+        start = start.up(1) orelse return false;
+    }
+    if (!primary and !logicalLineIsPrimaryPrompt(start)) return false;
+
+    // Rows after the cursor's logical line must hold no input. A prompt is a
+    // few rows; 64 bounds the walk on a large screen.
+    var below = cursor.page_pin.*;
+    var rows: usize = 0;
+    while (rows < 64) : (rows += 1) {
+        below = below.down(1) orelse break;
+        if (below.rowAndCell().row.wrap_continuation) continue;
+        if (rowHasInput(below)) return false;
+    }
+    return true;
+}
+
+/// Whether the logical line that starts at `start` is the input line of a
+/// primary prompt. See `cursorIsAtPrimaryPrompt`.
+fn logicalLineIsPrimaryPrompt(start: PageList.Pin) bool {
+    switch (start.rowAndCell().row.semantic_prompt) {
+        .none => return false,
+        .prompt => return true,
+        .prompt_continuation => {},
+    }
+
+    // Walk up to the prompt's first line.
+    var pin = start;
+    var rows: usize = 0;
+    while (rows < 64) : (rows += 1) {
+        pin = pin.up(1) orelse return false;
+        if (rowHasInput(pin)) return false;
+        const row = pin.rowAndCell().row;
+        if (row.wrap_continuation) continue;
+        switch (row.semantic_prompt) {
+            .prompt => return true,
+            .prompt_continuation => {},
+            .none => return false,
+        }
+    }
+    return false;
+}
+
+fn rowHasInput(pin: PageList.Pin) bool {
+    for (pin.cells(.all)) |cell| {
+        if (cell.semantic_content == .input and cell.hasText()) return true;
+    }
+    return false;
+}
+
 /// Horizontal tab moves the cursor to the next tabstop, clearing
 /// the screen to the left the tabstop.
 pub fn horizontalTab(self: *Terminal) void {
@@ -16243,6 +16318,136 @@ test "Terminal: cursorIsAtPrompt" {
     try t.linefeed();
     try t.semanticPrompt(.init(.prompt_start));
     try testing.expect(t.cursorIsAtPrompt());
+}
+
+test "Terminal: cursorIsAtPrimaryPrompt primary prompt and command output" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .cols = 20, .rows = 6 });
+    defer t.deinit(alloc);
+
+    // No shell integration: no evidence of a prompt.
+    try testing.expect(!t.cursorIsAtPrimaryPrompt());
+
+    try t.semanticPrompt(.init(.fresh_line_new_prompt));
+    for ("$ ") |c| try t.print(c);
+    try t.semanticPrompt(.init(.end_prompt_start_input));
+    try testing.expect(t.cursorIsAtPrimaryPrompt());
+
+    // A draft on the primary line is still the primary prompt.
+    for ("ls") |c| try t.print(c);
+    try testing.expect(t.cursorIsAtPrimaryPrompt());
+
+    // A running command, such as a builtin `read` waiting for an answer.
+    try t.semanticPrompt(.init(.end_input_start_output));
+    t.carriageReturn();
+    try t.linefeed();
+    for ("Secret: ") |c| try t.print(c);
+    try testing.expect(!t.cursorIsAtPrimaryPrompt());
+}
+
+test "Terminal: cursorIsAtPrimaryPrompt continuation of a pending command" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .cols = 20, .rows = 6 });
+    defer t.deinit(alloc);
+
+    try t.semanticPrompt(.init(.fresh_line_new_prompt));
+    for ("$ ") |c| try t.print(c);
+    try t.semanticPrompt(.init(.end_prompt_start_input));
+    for ("echo OLD \\") |c| try t.print(c);
+    t.carriageReturn();
+    try t.linefeed();
+    // zsh marks PS2 as a secondary prompt line.
+    try t.semanticPrompt(.{ .action = .prompt_start, .options_unvalidated = "k=s" });
+    for ("> ") |c| try t.print(c);
+    try t.semanticPrompt(.init(.end_prompt_start_input));
+    try testing.expect(t.cursorIsAtPrompt());
+    try testing.expect(!t.cursorIsAtPrimaryPrompt());
+}
+
+test "Terminal: cursorIsAtPrimaryPrompt multi-line primary prompt" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .cols = 20, .rows = 6 });
+    defer t.deinit(alloc);
+
+    // zsh marks the later lines of a multi-line PS1 as secondary too.
+    try t.semanticPrompt(.init(.fresh_line_new_prompt));
+    for ("~/project main") |c| try t.print(c);
+    t.carriageReturn();
+    try t.linefeed();
+    try t.semanticPrompt(.{ .action = .prompt_start, .options_unvalidated = "k=s" });
+    for ("$ ") |c| try t.print(c);
+    try t.semanticPrompt(.init(.end_prompt_start_input));
+    try testing.expect(t.cursorIsAtPrimaryPrompt());
+}
+
+test "Terminal: cursorIsAtPrimaryPrompt soft-wrapped draft" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .cols = 6, .rows = 6 });
+    defer t.deinit(alloc);
+
+    try t.semanticPrompt(.init(.fresh_line_new_prompt));
+    for ("$ ") |c| try t.print(c);
+    try t.semanticPrompt(.init(.end_prompt_start_input));
+    // Wraps onto the next row.
+    for ("echo hello") |c| try t.print(c);
+    try testing.expect(t.screens.active.cursor.y > 0);
+    try testing.expect(t.cursorIsAtPrimaryPrompt());
+}
+
+test "Terminal: cursorIsAtPrimaryPrompt prompt on a wrapped row" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .cols = 10, .rows = 6 });
+    defer t.deinit(alloc);
+
+    // zsh's PROMPT_SP after output without a final newline (here `^C`): it
+    // prints `%` and fills the row until it wraps, returns to column 0 of
+    // the wrapped row, and draws the prompt there.
+    for ("^C%") |c| try t.print(c);
+    for (0..8) |_| try t.print(' ');
+    t.carriageReturn();
+    try testing.expect(t.screens.active.cursor.page_row.wrap_continuation);
+    try t.semanticPrompt(.init(.fresh_line_new_prompt));
+    for ("$ ") |c| try t.print(c);
+    try t.semanticPrompt(.init(.end_prompt_start_input));
+    try testing.expect(t.cursorIsAtPrimaryPrompt());
+}
+
+test "Terminal: cursorIsAtPrimaryPrompt input below the cursor line" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .cols = 20, .rows = 6 });
+    defer t.deinit(alloc);
+
+    // A multi-line draft (a newline inserted without running it), with the
+    // cursor moved back to its first line: clearing that line would leave
+    // the second one to run with the next command.
+    try t.semanticPrompt(.init(.fresh_line_new_prompt));
+    for ("$ ") |c| try t.print(c);
+    try t.semanticPrompt(.init(.end_prompt_start_input));
+    for ("echo one") |c| try t.print(c);
+    t.carriageReturn();
+    try t.linefeed();
+    for ("rm -rf x") |c| try t.print(c);
+    t.setCursorPos(1, 3);
+    try testing.expect(!t.cursorIsAtPrimaryPrompt());
+}
+
+test "Terminal: cursorIsAtPrimaryPrompt alternate screen" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .cols = 10, .rows = 3 });
+    defer t.deinit(alloc);
+
+    try t.semanticPrompt(.init(.fresh_line_new_prompt));
+    try t.semanticPrompt(.init(.end_prompt_start_input));
+    try testing.expect(t.cursorIsAtPrimaryPrompt());
+    try t.switchScreenMode(.@"1049", true);
+    try testing.expect(!t.cursorIsAtPrimaryPrompt());
 }
 
 test "Terminal: cursorIsAtPrompt alternate screen" {

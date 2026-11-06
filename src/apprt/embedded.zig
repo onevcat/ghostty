@@ -1549,6 +1549,12 @@ pub const CAPI = struct {
         cell_height_px: u32,
     };
 
+    // ghostty_surface_input_state_s
+    const SurfaceInputState = extern struct {
+        primary_prompt: bool,
+        bracketed_paste: bool,
+    };
+
     // ghostty_clipboard_content_s
     //
     // One representation of clipboard contents. The data is binary-safe
@@ -2065,6 +2071,17 @@ pub const CAPI = struct {
             .height_px = surface.core_surface.size.screen.height,
             .cell_width_px = surface.core_surface.size.cell.width,
             .cell_height_px = surface.core_surface.size.cell.height,
+        };
+    }
+
+    /// Returns where a line of input sent now would go: whether the cursor
+    /// is on the input line of a primary shell prompt (OSC 133 shell
+    /// integration), and whether bracketed paste is enabled.
+    export fn ghostty_surface_input_state(surface: *Surface) SurfaceInputState {
+        const state = surface.core_surface.inputState();
+        return .{
+            .primary_prompt = state.primary_prompt,
+            .bracketed_paste = state.bracketed_paste,
         };
     }
 

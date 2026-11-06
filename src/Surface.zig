@@ -1025,6 +1025,24 @@ pub fn needsConfirmQuit(self: *Surface) bool {
     };
 }
 
+/// Where a line of input sent now would go: `primary_prompt` is true when the
+/// cursor is on the input line of a primary shell prompt (see
+/// `Terminal.cursorIsAtPrimaryPrompt`), and `bracketed_paste` is true when the
+/// program asked for bracketed paste (mode 2004).
+pub const InputState = struct {
+    primary_prompt: bool,
+    bracketed_paste: bool,
+};
+
+pub fn inputState(self: *Surface) InputState {
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    return .{
+        .primary_prompt = self.io.terminal.cursorIsAtPrimaryPrompt(),
+        .bracketed_paste = self.io.terminal.modes.get(.bracketed_paste),
+    };
+}
+
 /// Decode a program status report (OSC 7501) and hand it to the apprt as
 /// an action. The apprt keeps the records; `data` is the validated body.
 fn programStatus(
