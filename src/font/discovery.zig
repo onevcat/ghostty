@@ -62,6 +62,8 @@ pub const Descriptor = struct {
     bold: bool = false,
     italic: bool = false,
     monospace: bool = false,
+    /// Only requested by automatic Core Text fallback for CJK text.
+    prefer_cjk_sans: bool = false,
 
     /// Variation axes to apply to the font. This also impacts searching
     /// for fonts since fonts with the ability to set these variations
@@ -79,6 +81,7 @@ pub const Descriptor = struct {
         autoHash(hasher, self.bold);
         autoHash(hasher, self.italic);
         autoHash(hasher, self.monospace);
+        autoHash(hasher, self.prefer_cjk_sans);
         autoHash(hasher, self.variations.len);
         for (self.variations) |variation| {
             autoHash(hasher, variation.id);
@@ -344,6 +347,37 @@ pub const Fontconfig = struct {
 };
 
 pub const CoreText = struct {
+    /// Keep in sync with Prowl's GhosttyCJKFontFallback ranges.
+    pub fn isCJK(cp: u32) bool {
+        if (comptime options.backend != .coretext) return false;
+        return switch (cp) {
+            0x1100...0x11FF,
+            0x2E80...0x4DBF,
+            0x4E00...0x9FFF,
+            0xA960...0xA97F,
+            0xAC00...0xD7FF,
+            0xF900...0xFAFF,
+            0xFE10...0xFE1F,
+            0xFE30...0xFE4F,
+            0xFF00...0xFFDC,
+            0xFFE0...0xFFEF,
+            0x1AFF0...0x1B16F,
+            0x20000...0x323AF,
+            => true,
+            else => false,
+        };
+    }
+
+    fn isSans(face: *macos.text.Font) bool {
+        const traits: u32 = @bitCast(face.getSymbolicTraits());
+        return traits & macos.c.kCTFontClassMaskTrait == macos.c.kCTFontClassSansSerif;
+    }
+
+    pub fn deferCJK(face: DeferredFace) bool {
+        if (comptime options.backend != .coretext) return false;
+        return if (face.ct) |ct| !isSans(ct.font) else false;
+    }
+
     pub fn init(lib: Library) CoreText {
         _ = lib;
         // Required for the "interface" but does nothing for CoreText.
@@ -457,28 +491,19 @@ pub const CoreText = struct {
         collection: *Collection,
         desc: Descriptor,
     ) !DiscoverIterator {
-        // If we have a codepoint within the CJK unified ideographs block
-        // then we fallback to macOS to find a font that supports it because
-        // there isn't a better way manually with CoreText that I can find that
-        // properly takes into account system locale.
-        //
-        // References:
-        // - http://unicode.org/charts/PDF/U4E00.pdf
-        // - https://chromium.googlesource.com/chromium/src/+/main/third_party/blink/renderer/platform/fonts/LocaleInFonts.md#unified-han-ideographs
-        if (desc.codepoint >= 0x4E00 and
-            desc.codepoint <= 0x9FFF)
-        han: {
-            const han = try self.discoverCodepoint(
-                collection,
-                desc,
-            ) orelse break :han;
+        // Ask the system for a language-appropriate face before ranking
+        // installed fonts. A monospace trait alone often selects Mincho.
+        const prefer_sans = desc.prefer_cjk_sans;
+        if (prefer_sans or (desc.codepoint >= 0x4E00 and desc.codepoint <= 0x9FFF)) cjk: {
+            const preferred = try self.discoverCodepoint(collection, desc, prefer_sans) orelse break :cjk;
+            errdefer preferred.release();
 
             // This is silly but our discover iterator needs a slice so
             // we allocate here. This isn't a performance bottleneck but
             // this is something we can optimize very easily...
             const list = try alloc.alloc(*macos.text.FontDescriptor, 1);
             errdefer alloc.free(list);
-            list[0] = han;
+            list[0] = preferred;
 
             return DiscoverIterator{
                 .alloc = alloc,
@@ -498,6 +523,7 @@ pub const CoreText = struct {
             const ct_desc = try self.discoverCodepoint(
                 collection,
                 desc,
+                false,
             ) orelse break :codepoint;
 
             const list = try alloc.alloc(*macos.text.FontDescriptor, 1);
@@ -521,6 +547,7 @@ pub const CoreText = struct {
         self: *const CoreText,
         collection: *Collection,
         desc: Descriptor,
+        require_sans: bool,
     ) !?*macos.text.FontDescriptor {
         _ = self;
 
@@ -596,6 +623,8 @@ pub const CoreText = struct {
             macos.foundation.Range.init(0, range_len),
         ) orelse return null;
         defer font.release();
+
+        if (require_sans and !isSans(font)) return null;
 
         // Do not allow the last resort font to go through. This is the
         // last font used by CoreText if it can't find anything else and
@@ -681,10 +710,9 @@ pub const CoreText = struct {
         italic: bool = false,
         /// An exact (case-insensitive) match on the style string.
         exact_style: bool = false,
-        /// Whether the font is monospace, this is more important than any of
-        /// the other fields unless we're looking for a specific codepoint,
-        /// in which case that is the most important thing.
+        /// Prefer monospace for ordinary fallback and sans-serif for CJK.
         monospace: bool = false,
+        cjk_sans: bool = false,
         /// If we're looking for a codepoint, whether this font has it.
         codepoint: bool = false,
 
@@ -716,6 +744,9 @@ pub const CoreText = struct {
             // If we're searching for a codepoint, then we
             // prioritize fonts that have that codepoint.
             if (desc.codepoint > 0) {
+                if (desc.prefer_cjk_sans)
+                    self.cjk_sans = isSans(font);
+
                 // Turn UTF-32 into UTF-16 for CT API
                 var unichars: [2]u16 = undefined;
                 const pair = macos.foundation.stringGetSurrogatePairForLongCharacter(
@@ -1416,4 +1447,16 @@ test "windows" {
     var face = (try it.next()) orelse return error.TestFontNotFound;
     defer face.deinit();
     try testing.expect(face.hasCodepoint('A', null));
+}
+
+test "CJK fallback ranks sans above monospace only with a glyph" {
+    if (comptime options.backend != .coretext) return error.SkipZigTest;
+    const expect = std.testing.expect;
+    for ([_]u32{ 'あ', 'Ａ', '，', '가', '㈜', '中', 0x20000, 0x323AF }) |cp| try expect(CoreText.isCJK(cp));
+    for ([_]u32{ 'A', '∢', '😀', 0xFFDD, 0x323B0 }) |cp| try expect(!CoreText.isCJK(cp));
+    const sans: CoreText.Score = .{ .codepoint = true, .cjk_sans = true };
+    const mono: CoreText.Score = .{ .codepoint = true, .monospace = true };
+    const missing: CoreText.Score = .{ .cjk_sans = true, .monospace = true };
+    try expect(sans.int() > mono.int());
+    try expect(mono.int() > missing.int());
 }

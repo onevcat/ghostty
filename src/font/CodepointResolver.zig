@@ -156,8 +156,13 @@ pub fn getIndex(
             .text,
     };
 
-    // If we can find the exact value, then return that.
-    if (self.collection.getIndex(cp, style, p_mode)) |value| return value;
+    // A font discovered for a symbol or loaded by an unrelated map can
+    // cover CJK too. Give system sans-serif fallback a chance before it.
+    const prefer_sans = font.discovery.CoreText.isCJK(cp) and switch (p_mode) {
+        .default, .explicit => |mode| mode == .text,
+        .any => false,
+    };
+    if (self.collection.findIndex(cp, style, p_mode, prefer_sans)) |value| return value;
 
     // If we're not a regular font style, try looking for a regular font
     // that will satisfy this request. Blindly looking for unmatched styled
@@ -178,6 +183,7 @@ pub fn getIndex(
                 .bold = style == .bold or style == .bold_italic,
                 .italic = style == .italic or style == .bold_italic,
                 .monospace = false,
+                .prefer_cjk_sans = prefer_sans,
             }) catch break :discover;
             defer disco_it.deinit();
 
@@ -199,6 +205,16 @@ pub fn getIndex(
                     continue;
                 }
 
+                const defer_cjk = font.discovery.CoreText.deferCJK(deferred_face);
+                if (prefer_sans and defer_cjk) {
+                    // No sans-serif face covers this character. Reuse an
+                    // existing match instead of growing the collection.
+                    if (self.collection.getIndex(cp, style, p_mode)) |idx| {
+                        deferred_face.deinit();
+                        return idx;
+                    }
+                }
+
                 var buf: [256]u8 = undefined;
                 log.info("found codepoint 0x{X} in fallback face={s}", .{
                     cp,
@@ -207,6 +223,7 @@ pub fn getIndex(
                 return self.collection.addDeferred(alloc, deferred_face, .{
                     .style = style,
                     .fallback = true,
+                    .defer_cjk = defer_cjk,
                     .size_adjustment = font.default_fallback_adjustment,
                 }) catch {
                     deferred_face.deinit();
@@ -273,6 +290,7 @@ fn getIndexCodepointOverride(
         const idx = try self.collection.addDeferred(alloc, face, .{
             .style = .regular,
             .fallback = false,
+            .defer_cjk = font.discovery.CoreText.deferCJK(face),
             .size_adjustment = font.default_fallback_adjustment,
         });
         try self.descriptor_cache.put(alloc, desc, idx);
@@ -559,4 +577,65 @@ test "getIndex box glyph" {
     const idx = r.getIndex(alloc, 0x2500, .regular, null).?;
     try testing.expectEqual(Style.regular, idx.style);
     try testing.expectEqual(@backingInt(Collection.Index.Special.sprite), idx.idx);
+}
+
+test "CJK fallback keeps a mapped serif local to its range" {
+    if (comptime font.options.backend != .coretext) return error.SkipZigTest;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var lib = try Library.init(alloc);
+    defer lib.deinit();
+    var disco = Discover.init(lib);
+    defer disco.deinit();
+
+    var serif = try disco.discoverExactFamily("Hiragino Mincho ProN") orelse return error.SkipZigTest;
+    defer serif.deinit();
+    try testing.expect(font.discovery.CoreText.deferCJK(serif));
+    var map: CodepointMap = .{};
+    defer map.deinit(alloc);
+    try map.add(alloc, .{ .range = .{ '中', '中' }, .descriptor = .{ .family = "Hiragino Mincho ProN" } });
+    try map.add(alloc, .{ .range = .{ '文', '文' }, .descriptor = .{ .family = "Menlo" } });
+
+    var r: CodepointResolver = .{ .collection = .init(), .discover = &disco, .codepoint_map = map };
+    defer r.deinit(alloc);
+    r.collection.load_options = .{ .library = lib };
+    _ = try r.collection.add(alloc, try .init(lib, font.embedded.regular, .{ .size = .{ .points = 12 } }), .{
+        .style = .regular,
+        .fallback = false,
+        .size_adjustment = .none,
+    });
+
+    const mapped = r.getIndex(alloc, '中', .regular, null).?;
+    try testing.expect(r.collection.hasCodepoint(mapped, '文', .any));
+    _ = try r.collection.getFace(mapped);
+    const other = r.getIndex(alloc, '文', .regular, null).?;
+    try testing.expect(other.idx != mapped.idx);
+    try testing.expectEqual(mapped, r.getIndex(alloc, '中', .regular, null).?);
+    try testing.expectEqual(other, r.getIndex(alloc, '文', .regular, null).?);
+}
+
+test "CJK fallback respects a configured serif family" {
+    if (comptime font.options.backend != .coretext) return error.SkipZigTest;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var lib = try Library.init(alloc);
+    defer lib.deinit();
+    var disco = Discover.init(lib);
+    defer disco.deinit();
+    var r: CodepointResolver = .{ .collection = .init(), .discover = &disco };
+    defer r.deinit(alloc);
+    r.collection.load_options = .{ .library = lib };
+    _ = try r.collection.add(alloc, try .init(lib, font.embedded.regular, .{ .size = .{ .points = 12 } }), .{
+        .style = .regular,
+        .fallback = false,
+        .size_adjustment = .none,
+    });
+    const serif = try disco.discoverExactFamily("Hiragino Mincho ProN") orelse return error.SkipZigTest;
+    const configured = try r.collection.addDeferred(alloc, serif, .{
+        .style = .regular,
+        .fallback = false,
+        .size_adjustment = .none,
+    });
+    try testing.expectEqual(configured, r.getIndex(alloc, '中', .regular, null).?);
+    try testing.expectEqual(configured, r.getIndex(alloc, '文', .bold, null).?);
 }

@@ -89,6 +89,8 @@ pub const AddOptions = struct {
     size_adjustment: SizeAdjustment,
     /// Whether this is a fallback face.
     fallback: bool,
+    /// A dynamically loaded face to use only as a last resort for CJK text.
+    defer_cjk: bool = false,
 };
 
 pub const AddError =
@@ -143,6 +145,7 @@ pub fn add(
         .entry = .{
             .face = .{ .loaded = owned_face },
             .fallback = opts.fallback,
+            .defer_cjk = opts.defer_cjk,
             .scale_factor = .{ .scale = scale_factor },
         },
     });
@@ -181,6 +184,7 @@ pub fn addDeferred(
         .entry = .{
             .face = .{ .deferred = face },
             .fallback = opts.fallback,
+            .defer_cjk = opts.defer_cjk,
             .scale_factor = .{ .adjustment = opts.size_adjustment },
         },
     });
@@ -276,10 +280,21 @@ pub fn getIndex(
     style: Style,
     p_mode: PresentationMode,
 ) ?Index {
+    return self.findIndex(cp, style, p_mode, false);
+}
+
+pub fn findIndex(
+    self: *const Collection,
+    cp: u32,
+    style: Style,
+    p_mode: PresentationMode,
+    prefer_cjk_sans: bool,
+) ?Index {
     var i: usize = 0;
     var it = self.faces.get(style).constIterator(0);
     while (it.next()) |entry_or_alias| {
-        if (entry_or_alias.getConstEntry().hasCodepoint(cp, p_mode)) {
+        const entry = entry_or_alias.getConstEntry();
+        if (!(prefer_cjk_sans and entry.defer_cjk) and entry.hasCodepoint(cp, p_mode)) {
             return .{
                 .style = style,
                 .idx = @intCast(i),
@@ -763,6 +778,8 @@ pub const Entry = struct {
     /// Whether this face is a fallback face, see
     /// main doc comment on Entry for more info.
     fallback: bool,
+    /// A dynamically loaded face to use only as a last resort for CJK text.
+    defer_cjk: bool = false,
 
     /// Factor to multiply the collection size by for this face, or
     /// else the size adjustment that should be used to calculate
